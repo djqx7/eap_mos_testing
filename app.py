@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import os
 import time
+import threading
 from datetime import datetime
 
 import gspread
@@ -18,6 +19,17 @@ NUM_PARTICIPANTS = 40
 SPREADSHEET_NAME = "TTS_MOS_Evaluation_Data"
 
 WORKSHEET_NAME = "responses"
+
+# Registry tab: remembers which name was given which set.
+# It is created automatically if it does not exist.
+REGISTRY_WORKSHEET_NAME = "participants"
+
+REGISTRY_HEADERS = [
+    "name_key",
+    "participant_name",
+    "participant_id",
+    "assigned_at"
+]
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -48,7 +60,7 @@ MOS_OPTIONS = [
 
 st.set_page_config(
     page_title="TTS MOS Evaluation",
-    page_icon="🎧",
+    page_icon="",
     layout="centered"
 )
 
@@ -185,7 +197,7 @@ for pid, group in assignments_df.groupby("participant_id"):
 # GOOGLE SHEETS CONNECTION
 # =========================================================
 
-def connect_sheet():
+def connect_sheets():
 
     credentials = Credentials.from_service_account_info(
         st.secrets["gcp_service_account"],
@@ -199,18 +211,39 @@ def connect_sheet():
 
     spreadsheet = client.open(SPREADSHEET_NAME)
 
-    return spreadsheet.worksheet(WORKSHEET_NAME)
+    responses_ws = spreadsheet.worksheet(WORKSHEET_NAME)
+
+    try:
+
+        registry_ws = spreadsheet.worksheet(
+            REGISTRY_WORKSHEET_NAME
+        )
+
+    except gspread.exceptions.WorksheetNotFound:
+
+        registry_ws = spreadsheet.add_worksheet(
+            title=REGISTRY_WORKSHEET_NAME,
+            rows=200,
+            cols=len(REGISTRY_HEADERS)
+        )
+
+        registry_ws.append_row(
+            REGISTRY_HEADERS,
+            value_input_option="RAW"
+        )
+
+    return responses_ws, registry_ws
 
 
 @st.cache_resource
-def get_sheet():
+def get_sheets():
 
-    return connect_sheet()
+    return connect_sheets()
 
 
 try:
 
-    sheet = get_sheet()
+    sheet, registry_sheet = get_sheets()
 
 except Exception as e:
 
@@ -243,6 +276,74 @@ def get_participant_assignments(pid):
     ).reset_index(drop=True)
 
     return participant_df
+
+
+# =========================================================
+# HELPER: NAME -> PARTICIPANT SET (automatic assignment)
+# =========================================================
+
+@st.cache_resource
+def get_assign_lock():
+
+    return threading.Lock()
+
+
+def normalize_name(name):
+
+    # "  Asha   Rao " and "asha rao" count as the same person
+    return " ".join(name.lower().split())
+
+
+def get_or_assign_participant(name):
+    """
+    Returns the participant set (e.g. 'P07') for this name.
+
+    - A name seen before gets the same set back (so they can resume).
+    - A new name gets the lowest-numbered set not used yet.
+    - Returns None if all sets are already taken.
+    """
+
+    name_key = normalize_name(name)
+
+    # the lock stops two people who click Start at the same moment
+    # from being given the same set
+    with get_assign_lock():
+
+        registry = registry_sheet.get_all_records()
+
+        for row in registry:
+
+            if str(row.get("name_key", "")).strip() == name_key:
+
+                return str(row.get("participant_id", "")).strip()
+
+        used = {
+            str(row.get("participant_id", "")).strip()
+            for row in registry
+        }
+
+        # also treat any set that already has saved responses as used
+        for row in sheet.get_all_records():
+
+            used.add(str(row.get("participant_id", "")).strip())
+
+        for candidate in valid_participants:
+
+            if candidate not in used:
+
+                registry_sheet.append_row(
+                    [
+                        name_key,
+                        name.strip(),
+                        candidate,
+                        datetime.now().isoformat()
+                    ],
+                    value_input_option="RAW"
+                )
+
+                return candidate
+
+    return None
 
 
 # =========================================================
@@ -359,12 +460,12 @@ if "trial_index" not in st.session_state:
 
 
 # =========================================================
-# INSTRUCTIONS AND PARTICIPANT LOGIN
+# INSTRUCTIONS AND LOGIN (NAME ONLY)
 # =========================================================
 
 if st.session_state.participant_id is None:
 
-    st.title("🎧 TTS Speech Quality Evaluation")
+    st.title("TTS Speech Quality Evaluation")
 
     st.markdown("""
 ## Instructions
@@ -374,11 +475,6 @@ Welcome to the TTS Speech Quality Evaluation Study.
 You will listen to **40 synthesized speech samples** generated
 using a trained Text-to-Speech (TTS) model.
 
-Each participant will receive:
-
-- 10 common audio samples shared by all participants.
-- 30 unique audio samples assigned exclusively to you.
-
 For every audio sample, the intended text (transcription) is shown
 below the audio player. Please answer the following questions.
 
@@ -387,12 +483,12 @@ below the audio player. Please answer the following questions.
 Rate the overall quality of the generated speech.
 
 | Rating | Description |
-|---|---|
-| 1 | Bad |
-| 2 | Poor |
-| 3 | Fair |
-| 4 | Good |
-| 5 | Excellent |
+|--------|-------------|
+| 1      | Bad         |
+| 2      | Poor        |
+| 3      | Fair        |
+| 4      | Good        |
+| 5      | Excellent   |
 
 ### Question 2: Emotion Identification
 
@@ -417,35 +513,29 @@ Identify the emotion that you perceive in the audio.
 ### Additional Information
 
 - Total audio samples: 40.
-- Estimated duration: 15–25 minutes.
+- Estimated duration: " " minutes.
 - Responses are saved after each trial.
-- If you accidentally refresh the page, enter the same
-  participant ID to resume.
+- If you accidentally refresh the page, enter the same name
+  to resume where you left off.
 
-Thank you for participating!
+Thank you for participating.
 """)
 
     st.divider()
 
-    participant_id = st.selectbox(
-        "Select your assigned Participant ID:",
-        options=[""] + valid_participants
+    participant_name = st.text_input(
+        "Enter your full name:",
+        placeholder="Your name"
     )
 
-    participant_name = st.text_input(
-        "Enter your name:",
-        placeholder="Your name"
+    st.caption(
+        "Use your full name, and use exactly the same name if you "
+        "come back later to resume."
     )
 
     if st.button("Start / Resume"):
 
-        if participant_id == "":
-
-            st.warning(
-                "Please select your Participant ID."
-            )
-
-        elif participant_name.strip() == "":
+        if participant_name.strip() == "":
 
             st.warning(
                 "Please enter your name."
@@ -455,12 +545,26 @@ Thank you for participating!
 
             try:
 
+                participant_id = get_or_assign_participant(
+                    participant_name
+                )
+
+                if participant_id is None:
+
+                    st.error(
+                        "All evaluation slots are already taken. "
+                        "Please contact the study organizer."
+                    )
+
+                    st.stop()
+
                 progress = load_progress(participant_id)
 
                 if progress["completed"]:
 
                     st.success(
-                        "You have already completed this study."
+                        "You have already completed this study. "
+                        "Thank you!"
                     )
 
                     st.stop()
@@ -526,7 +630,7 @@ if trial_pos >= TOTAL_TRIALS:
     st.markdown("""
 Your responses have been recorded successfully.
 
-Thank you for contributing to this study!
+Thank you for contributing to this study.
 """)
 
     st.stop()
@@ -560,7 +664,7 @@ transcription = str(trial["transcription"])
 st.title("TTS Speech Quality Evaluation")
 
 st.markdown(
-    f"**Participant ID:** {pid}"
+    f"**Participant:** {participant_name}"
 )
 
 st.markdown(
@@ -618,8 +722,7 @@ st.markdown(
 )
 
 st.caption(
-    "1 = Bad | 2 = Poor | 3 = Fair | "
-    "4 = Good | 5 = Excellent"
+    "| 1 = Bad | 2 = Poor | 3 = Fair | 4 = Good | 5 = Excellent |"
 )
 
 mos_rating = st.radio(
