@@ -513,7 +513,7 @@ Identify the emotion that you perceive in the audio.
 ### Additional Information
 
 - Total audio samples: 40.
-- Estimated duration: " " minutes.
+- Estimated duration: 30 to 40 minutes.
 - Responses are saved after each trial.
 - If you accidentally refresh the page, enter the same name
   to resume where you left off.
